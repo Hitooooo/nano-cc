@@ -1,40 +1,48 @@
 #!/usr/bin/env python3
+"""
+s06_subagent.py - Subagents
 
-import logging, json
+The task tool runs a second agent loop with a fresh message list. Both
+loops share the working directory, but only the final text returns to
+the parent conversation.
+
+    Parent agent                    Subagent
+    +------------------+            +------------------+
+    | messages=[...]   |            | messages=[prompt]|
+    |                  |   task     |                  |
+    | tool: task       | ---------> | own agent loop   |
+    |                  |            | base tools only  |
+    | tool_result      | <--------- | final text       |
+    +------------------+            +------------------+
+
+The subagent has no task tool, so it cannot delegate again.
+"""
+
 import os
+import re
 import subprocess
 from pathlib import Path
-import re
-import ast
-from anthropic import Anthropic
-from dotenv import load_dotenv
-
-from config import setup_logging
 
 try:
     import readline
-
     readline.parse_and_bind('set bind-tty-special-chars off')
+    readline.parse_and_bind('set input-meta on')
+    readline.parse_and_bind('set output-meta on')
+    readline.parse_and_bind('set convert-meta off')
 except ImportError:
     pass
 
-setup_logging()
-logger = logging.getLogger(__name__)
+from anthropic import Anthropic
+from dotenv import load_dotenv
 
 load_dotenv(override=True)
-
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
-logger.info("ANTHROPIC_BASE_URL=%s", os.getenv("ANTHROPIC_BASE_URL", ""))
-logger.info("ANTHROPIC_API_KEY=%s...", os.getenv("ANTHROPIC_API_KEY", "")[:8])
-logger.info("MODEL_ID=%s", os.getenv("MODEL_ID", ""))
-
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL", ""))
-MODEL = os.getenv("MODEL_ID", "")
 WORKDIR = Path.cwd()
+client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
+MODEL = os.environ["MODEL_ID"]
 
-# s05 change: SYSTEM prompt adds planning guidance
 ENVIRONMENT_PROMPT = (
     "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix "
     "Bash or PowerShell syntax, and prefer dedicated file tools for file operations"
@@ -43,19 +51,24 @@ ENVIRONMENT_PROMPT = (
 )
 SYSTEM = (
     f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
-    "Before starting any multi-step task, use todo_write to plan your steps. "
-    "Update status as you go."
+    "Use task for focused exploration or a self-contained subtask."
+)
+SUB_SYSTEM = (
+    f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
+    "Complete the given task, then return a concise final answer."
 )
 
 
-# -- Tool implementations from s02-s04 --
+# -- Base tools --
 
 def run_bash(command: str) -> str:
     try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, errors="replace", timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        return out[:50000] if out else "(no output)"
+        result = subprocess.run(
+            command, shell=True, cwd=WORKDIR,
+            capture_output=True, text=True, errors="replace", timeout=120,
+        )
+        output = (result.stdout + result.stderr).strip()
+        return output[:50000] if output else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout (120s)"
 
@@ -93,10 +106,10 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
 
 
 def run_glob(pattern: str) -> str:
-    import glob as g
+    import glob
     try:
         matches = sorted({
-            match for match in g.glob(
+            match for match in glob.glob(
                 pattern, root_dir=WORKDIR, recursive=True)
             if (WORKDIR / match).resolve().is_relative_to(WORKDIR)
         })
@@ -108,116 +121,30 @@ def run_glob(pattern: str) -> str:
         return f"Error: {e}"
 
 
-# -- New in s05: structured state the model updates --
-
-class TodoManager:
-    def __init__(self):
-        self.items: list[dict] = []
-
-    def update(self, todos: list | str) -> str:
-        if isinstance(todos, str):
-            try:
-                todos = json.loads(todos)
-            except json.JSONDecodeError:
-                try:
-                    todos = ast.literal_eval(todos)
-                except (SyntaxError, ValueError) as e:
-                    raise ValueError("todos must be a list or JSON array string") from e
-
-        if not isinstance(todos, list):
-            raise ValueError("todos must be a list")
-        if len(todos) > 20:
-            raise ValueError("Max 20 todos allowed")
-
-        validated = []
-        in_progress_count = 0
-        for index, todo in enumerate(todos):
-            if not isinstance(todo, dict):
-                raise ValueError(f"todos[{index}] must be an object")
-
-            content = str(todo.get("content", "")).strip()
-            status = str(todo.get("status", "pending")).lower()
-            if not content:
-                raise ValueError(f"todos[{index}] requires content")
-            if status not in ("pending", "in_progress", "completed"):
-                raise ValueError(f"todos[{index}] has invalid status '{status}'")
-            if status == "in_progress":
-                in_progress_count += 1
-            validated.append({"content": content, "status": status})
-
-        if in_progress_count > 1:
-            raise ValueError("Only one todo can be in_progress at a time")
-
-        self.items = validated
-        return self.render()
-
-    def render(self) -> str:
-        if not self.items:
-            return "No todos."
-
-        lines = []
-        for todo in self.items:
-            marker = {
-                "pending": "[ ]",
-                "in_progress": "[>]",
-                "completed": "[x]",
-            }[todo["status"]]
-            lines.append(f"{marker} {todo['content']}")
-
-        done = sum(todo["status"] == "completed" for todo in self.items)
-        lines.append(f"\n({done}/{len(self.items)} completed)")
-        return "\n".join(lines)
-
-
-TODO = TodoManager()
-
-
-def run_todo_write(todos: list | str) -> str:
-    try:
-        output = TODO.update(todos)
-    except ValueError as e:
-        return f"Error: {e}"
-    print(f"\n\033[33m## Current Tasks\033[0m\n{output}")
-    return output
-
-
-TOOLS = [
+BASE_TOOLS = [
     {"name": "bash", "description": "Run a shell command.",
      "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
     {"name": "read_file", "description": "Read file contents.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
-                      "required": ["path"]}},
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
     {"name": "write_file", "description": "Write content to a file.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                      "required": ["path", "content"]}},
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
     {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"},
-                                                       "new_text": {"type": "string"}},
-                      "required": ["path", "old_text", "new_text"]}},
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
     {"name": "glob", "description": "Find files matching a glob pattern; ** matches recursively.",
      "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
-    # s05: new tool
-    {"name": "todo_write", "description": "Create and manage a task list for your current coding session.",
-     "input_schema": {"type": "object", "properties": {"todos": {"type": "array", "maxItems": 20,
-                                                                 "items": {"type": "object", "properties": {
-                                                                     "content": {"type": "string", "minLength": 1},
-                                                                     "status": {"type": "string",
-                                                                                "enum": ["pending", "in_progress",
-                                                                                         "completed"]}},
-                                                                           "required": ["content", "status"]}}},
-                      "required": ["todos"]}},
 ]
 
-TOOL_HANDLERS = {
+BASE_HANDLERS = {
     "bash": run_bash,
     "read_file": run_read,
     "write_file": run_write,
     "edit_file": run_edit,
     "glob": run_glob,
-    "todo_write": run_todo_write,
 }
 
-# -- New in s04: hook system (s03 permission logic now uses hooks) --
+
+# -- Hooks --
+
 HOOKS = {"UserPromptSubmit": [], "PreToolUse": [], "PostToolUse": [], "Stop": []}
 
 
@@ -228,25 +155,24 @@ def register_hook(event: str, callback):
 def trigger_hooks(event: str, *args):
     for callback in HOOKS[event]:
         result = callback(*args)
-        if result is not None:  # A hook result blocks this tool call.
+        if result is not None:
             return result
     return None
 
 
-# s03 permission check logic, now wrapped as a hook
-DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda"]
+DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if="]
 DESTRUCTIVE_COMMAND_WORD = re.compile(
     r"(?i)(?:^|[;&|()\n])\s*(?:rm|del)(?=\s|$|[;&|()])"
 )
 DESTRUCTIVE = ["rm ", "> /etc/", "chmod 777"]
 
 
-def contains_destructive_command(command) -> bool:
+def contains_destructive_command(command: str) -> bool:
     return bool(DESTRUCTIVE_COMMAND_WORD.search(command))
 
 
 def permission_hook(block):
-    """PreToolUse: s03 check_permission() logic moved here."""
+    """PreToolUse: block denied operations and ask about risky ones."""
     if block.name == "bash":
         command = block.input.get("command", "")
         for pattern in DENY_LIST:
@@ -254,17 +180,18 @@ def permission_hook(block):
                 print(f"\n\033[31m[blocked] '{pattern}'\033[0m")
                 return "Permission denied by deny list"
         if contains_destructive_command(command) or any(
-                kw in command for kw in DESTRUCTIVE
+            keyword in command for keyword in DESTRUCTIVE
         ):
-            print(f"\n\033[33m[permission] Potentially destructive command\033[0m")
+            print("\n\033[33m[permission] Potentially destructive command\033[0m")
             print(f"   Tool: {block.name}({block.input})")
             choice = input("   Allow? [y/N] ").strip().lower()
             if choice not in ("y", "yes"):
                 return "Permission denied by user"
+
     if block.name in ("read_file", "write_file", "edit_file"):
         path = block.input.get("path", "")
         if not (WORKDIR / path).resolve().is_relative_to(WORKDIR):
-            print(f"\n\033[33m[permission] Access outside workspace\033[0m")
+            print("\n\033[33m[permission] Access outside workspace\033[0m")
             print(f"   Tool: {block.name}({block.input})")
             choice = input("   Allow? [y/N] ").strip().lower()
             if choice not in ("y", "yes"):
@@ -286,17 +213,24 @@ def large_output_hook(block, output):
     return None
 
 
-# UserPromptSubmit hook: log user input before it reaches the LLM
 def context_inject_hook(query: str):
+    """UserPromptSubmit: log the working directory."""
     print(f"\033[90m[HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
     return None
 
 
-# Stop hook: print summary when loop is about to exit
 def summary_hook(messages: list):
-    tool_count = sum(1 for m in messages
-                     for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-                     if isinstance(b, dict) and b.get("type") == "tool_result")
+    """Stop: print the number of tool results in this message list."""
+    tool_count = sum(
+        1
+        for message in messages
+        for block in (
+            message.get("content")
+            if isinstance(message.get("content"), list)
+            else []
+        )
+        if isinstance(block, dict) and block.get("type") == "tool_result"
+    )
     print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
     return None
 
@@ -308,11 +242,100 @@ register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
 
+def execute_tool(block, handlers: dict) -> str:
+    blocked = trigger_hooks("PreToolUse", block)
+    if blocked:
+        return str(blocked)
+
+    handler = handlers.get(block.name)
+    try:
+        output = handler(**block.input) if handler else f"Unknown: {block.name}"
+    except Exception as e:
+        output = f"Error: {e}"
+
+    trigger_hooks("PostToolUse", block, output)
+    return str(output)
+
+
+# -- New in s06: a nested agent loop with fresh messages --
+
+SUB_TOOLS = list(BASE_TOOLS)
+SUB_HANDLERS = dict(BASE_HANDLERS)
+
+
+def extract_text(content) -> str:
+    if not isinstance(content, list):
+        return str(content)
+    return "\n".join(
+        getattr(block, "text", "")
+        for block in content
+        if getattr(block, "type", None) == "text"
+    )
+
+
+def run_subagent(prompt: str) -> str:
+    print("\n\033[35m[Subagent started]\033[0m")
+    messages = [{"role": "user", "content": prompt}]
+
+    for _ in range(30):
+        response = client.messages.create(
+            model=MODEL,
+            system=SUB_SYSTEM,
+            messages=messages,
+            tools=SUB_TOOLS,
+            max_tokens=8000,
+        )
+        messages.append({"role": "assistant", "content": response.content})
+
+        tool_calls = [
+            block for block in response.content if block.type == "tool_use"
+        ]
+        if not tool_calls:
+            force = trigger_hooks("Stop", messages)
+            if force:
+                messages.append({"role": "user", "content": force})
+                continue
+            print("\033[35m[Subagent done]\033[0m")
+            return extract_text(response.content) or "(no summary)"
+
+        results = []
+        for block in tool_calls:
+            output = execute_tool(block, SUB_HANDLERS)
+            print(f"  \033[90m[sub] {block.name}: {output[:100]}\033[0m")
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": output,
+            })
+        messages.append({"role": "user", "content": results})
+
+    print("\033[35m[Subagent stopped]\033[0m")
+    return "Subagent stopped after 30 turns without a final answer."
+
+
+TASK_TOOL = {
+    "name": "task",
+    "description": "Run a subagent with fresh conversation context and return its final text.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"prompt": {"type": "string", "minLength": 1}},
+        "required": ["prompt"],
+    },
+}
+
+TOOLS = [*BASE_TOOLS, TASK_TOOL]
+TOOL_HANDLERS = {**BASE_HANDLERS, "task": run_subagent}
+
+
+# -- Parent agent loop --
+
 def agent_loop(messages: list):
-    rounds_since_todo = 0
     while True:
         response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages, tools=TOOLS,
+            model=MODEL,
+            system=SYSTEM,
+            messages=messages,
+            tools=TOOLS,
             max_tokens=8000,
         )
         messages.append({"role": "assistant", "content": response.content})
@@ -326,46 +349,27 @@ def agent_loop(messages: list):
                 messages.append({"role": "user", "content": force})
                 continue
             return
+
         results = []
-        used_todo = False
         for block in tool_calls:
-            blocked = trigger_hooks("PreToolUse", block)
-            if blocked:
-                results.append({"type": "tool_result", "tool_use_id": block.id,
-                                "content": str(blocked)})
-                continue
-            handler = TOOL_HANDLERS.get(block.name)
-            try:
-                output = handler(**block.input) if handler else f"Unknown: {block.name}"
-            except Exception as e:
-                output = f"Error: {e}"
-
-            trigger_hooks("PostToolUse", block, output)  # s04: post hook
-
-            if block.name == "todo_write":
-                used_todo = True
-
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": str(output)})
-
-        rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
-        if rounds_since_todo >= 3:
-            results.append({"type": "text",
-                            "text": "<reminder>Update your todos.</reminder>"})
-            rounds_since_todo = 0
-
+            output = execute_tool(block, TOOL_HANDLERS)
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": output,
+            })
         messages.append({"role": "user", "content": results})
 
 
-# ── Entry point ──────────────────────────────────────────
 if __name__ == "__main__":
-    print("s05: TodoWrite - plan before execution")
+    print("s06: Subagent - fresh messages, final text returns")
     print("Enter a question, press Enter to send. Type q to quit.\n")
 
     history = []
     while True:
         try:
             # \001/\002 tell Readline the ANSI escapes have zero display width.
-            query = input("\001\033[36m\002s05 >> \001\033[0m\002")
+            query = input("\001\033[36m\002s06 >> \001\033[0m\002")
         except (EOFError, KeyboardInterrupt):
             break
         if not query.strip():
